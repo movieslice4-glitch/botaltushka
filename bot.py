@@ -91,6 +91,15 @@ def init_db() -> None:
     _conn = sqlite3.connect(os.path.join(DATA_DIR, "olx.db"), check_same_thread=False)
     _conn.row_factory = sqlite3.Row
     _conn.executescript(SCHEMA)
+    cols = {r["name"] for r in _conn.execute("PRAGMA table_info(searches)")}
+    for name, ddl in (
+        ("last_check", "INTEGER"),
+        ("last_error", "TEXT NOT NULL DEFAULT ''"),
+        ("notified", "INTEGER NOT NULL DEFAULT 0"),
+        ("seeded_at", "INTEGER"),
+    ):
+        if name not in cols:
+            _conn.execute(f"ALTER TABLE searches ADD COLUMN {name} {ddl}")
     _conn.commit()
 
 
@@ -149,6 +158,46 @@ def search_stats(search_id: int):
     ).fetchall()
     med = statistics.median(r["price"] for r in rows) if rows else None
     return total, med
+
+
+def ago(ts) -> str:
+    if not ts:
+        return "ещё не было"
+    d = int(time.time() - ts)
+    if d < 60:
+        return "только что"
+    if d < 3600:
+        return f"{d // 60} мин назад"
+    if d < 86400:
+        return f"{d // 3600} ч назад"
+    return f"{d // 86400} дн назад"
+
+
+def new_last_24h(s) -> int:
+    """Сколько новых объявлений появилось по поиску за сутки (без стартовой базы)."""
+    since = max(time.time() - 86400, (s["seeded_at"] or s["created"]))
+    return _conn.execute(
+        "SELECT COUNT(*) FROM seen WHERE search_id = ? AND first_seen > ?",
+        (s["id"], since),
+    ).fetchone()[0]
+
+
+def health(s):
+    """(иконка, текст): работает ли поиск прямо сейчас."""
+    if not s["active"]:
+        return "⏸", "На паузе"
+    if s["last_error"]:
+        return "⚠️", f"Ошибка: {s['last_error']}"
+    if not s["last_check"]:
+        return "⏳", "Ещё не проверялся"
+    if time.time() - s["last_check"] > POLL_INTERVAL * 3 + 300:
+        return "⚠️", "Давно не проверялся"
+    return "✅", "Работает"
+
+
+def set_error(search_id: int, text: str) -> None:
+    _conn.execute("UPDATE searches SET last_error = ? WHERE id = ?", (text, search_id))
+    _conn.commit()
 
 
 # ------------------------------------------------------------------- OLX
@@ -304,6 +353,12 @@ async def report_seed(bot: Bot, client: httpx.AsyncClient, s, fresh: list) -> No
         for o, drop in deals[:5]:
             await notify(bot, client, chat_id, o, drop)
             await asyncio.sleep(0.5)
+        if deals:
+            _conn.execute(
+                "UPDATE searches SET notified = notified + ? WHERE id = ?",
+                (min(len(deals), 5), s["id"]),
+            )
+            _conn.commit()
 
 
 async def process_search(bot: Bot, client: httpx.AsyncClient, s) -> None:
@@ -315,6 +370,12 @@ async def process_search(bot: Bot, client: httpx.AsyncClient, s) -> None:
         if len(batch) < PAGE_SIZE:
             break
         await asyncio.sleep(1.5)
+
+    _conn.execute(
+        "UPDATE searches SET last_check = ?, last_error = '' WHERE id = ?",
+        (int(time.time()), s["id"]),
+    )
+    _conn.commit()
 
     exclude = [w.strip() for w in s["exclude"].lower().split(",") if w.strip()]
     fresh: list = []  # новые объявления этого прохода
@@ -344,11 +405,18 @@ async def process_search(bot: Bot, client: httpx.AsyncClient, s) -> None:
     _conn.commit()
 
     if not seeded:
-        _conn.execute("UPDATE searches SET seeded = 1 WHERE id = ?", (s["id"],))
+        _conn.execute(
+            "UPDATE searches SET seeded = 1, seeded_at = ? WHERE id = ?",
+            (int(time.time()), s["id"]),
+        )
         _conn.commit()
         log.info("search %s: база цен собрана (%d объявлений)", s["id"], len(fresh))
         await report_seed(bot, client, s, fresh)
     elif sent:
+        _conn.execute(
+            "UPDATE searches SET notified = notified + ? WHERE id = ?", (sent, s["id"])
+        )
+        _conn.commit()
         log.info("search %s: отправлено %d", s["id"], sent)
 
 
@@ -370,6 +438,7 @@ async def poller(bot: Bot) -> None:
                 except httpx.HTTPStatusError as e:
                     code = e.response.status_code
                     log.warning("search %s: HTTP %s", s["id"], code)
+                    set_error(s["id"], f"OLX вернул HTTP {code}")
                     hint = (
                         "Похоже, OLX блокирует запросы с сервера. Бот подождёт и повторит."
                         if code in (403, 429)
@@ -381,6 +450,7 @@ async def poller(bot: Bot) -> None:
                         await asyncio.sleep(120)  # нас притормозили - ждём
                 except Exception:
                     log.exception("search %s failed", s["id"])
+                    set_error(s["id"], "сбой при проверке (см. логи)")
                     await alert_owner(bot, "error",
                                       "⚠️ Ошибка при проверке OLX, детали в логах Railway.")
                 await asyncio.sleep(random.uniform(3, 7))
@@ -411,7 +481,11 @@ HELP = (
     "💡 <b>Советы</b>\n"
     "• Чем конкретнее запрос (модель, объём памяти), тем точнее оценка.\n"
     "• Минус-слова отсекают чехлы, запчасти и «на разборку».\n"
-    "• Скидка 70% и больше - частая примета обмана, проверяйте продавца."
+    "• Скидка 70% и больше - частая примета обмана, проверяйте продавца.\n\n"
+    "🩺 <b>Как понять, что поиск работает</b>\n"
+    "Откройте 📋 Мои поиски и нужный поиск: там статус, время последней проверки "
+    "и число новых объявлений за сутки. Если статус ✅, а уведомлений нет - "
+    "значит, выгодных новых объявлений пока не было."
 )
 
 P_QUERY = (
@@ -481,7 +555,7 @@ def render_list(chat_id: int):
     ).fetchall()
     kb = []
     for s in rows:
-        icon = "▶️" if s["active"] else "⏸"
+        icon = health(s)[0]
         kb.append([InlineKeyboardButton(
             text=f"{icon} {s['query'][:30]} · −{s['discount']}%",
             callback_data=f"s:open:{s['id']}",
@@ -502,7 +576,7 @@ def render_list(chat_id: int):
 
 def render_card(s):
     total, med = search_stats(s["id"])
-    status = "▶️ Активен" if s["active"] else "⏸ На паузе"
+    icon, status = health(s)
     ex = html.escape(s["exclude"]) if s["exclude"] else "нет"
     base = f"{total} объявл."
     if med:
@@ -514,8 +588,13 @@ def render_card(s):
         f"🎯 Выгодно: от −{s['discount']}% к медиане\n"
         f"🚫 Минус-слова: {ex}\n"
         f"📊 В базе: {base}\n"
-        f"🔔 Статус: {status}"
+        f"{icon} Статус: {status}\n"
+        f"🕒 Последняя проверка: {ago(s['last_check'])}\n"
+        f"🆕 Новых объявлений за 24 ч: {new_last_24h(s)}\n"
+        f"📨 Уведомлений отправлено: {s['notified']}"
     )
+    if icon == "✅" and s["seeded"] and not s["notified"]:
+        text += "\n\nℹ️ Уведомлений пока нет: подходящих выгодных объявлений ещё не появлялось."
     if not s["seeded"]:
         text += "\n\n⏳ Собираю базу цен - это займёт пару минут."
     toggle = "⏸ Пауза" if s["active"] else "▶️ Включить"
@@ -827,6 +906,10 @@ async def cb_toggle(cb: CallbackQuery) -> None:
         return
     new = 0 if s["active"] else 1
     _conn.execute("UPDATE searches SET active = ? WHERE id = ?", (new, sid))
+    if new:
+        _conn.execute(
+            "UPDATE searches SET last_check = NULL, last_error = '' WHERE id = ?", (sid,)
+        )
     _conn.commit()
     await cb.answer("▶️ Включён" if new else "⏸ Поставлен на паузу")
     text, kb = render_card(get_search(sid, cb.message.chat.id))
@@ -969,6 +1052,17 @@ async def no_access_cb(cb: CallbackQuery) -> None:
 
 
 # ---------------------------------------------------------------------- main
+async def poller_forever(bot: Bot) -> None:
+    while True:
+        try:
+            await poller(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("poller crashed, restarting in 30s")
+            await asyncio.sleep(30)
+
+
 async def main() -> None:
     init_db()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -983,7 +1077,7 @@ async def main() -> None:
     dp.include_router(router)
     dp.include_router(admin)
     dp.include_router(denied)
-    task = asyncio.create_task(poller(bot))
+    task = asyncio.create_task(poller_forever(bot))
     try:
         await dp.start_polling(bot)
     finally:
