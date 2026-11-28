@@ -41,6 +41,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])  # ваш Telegram ID, управляет доступом
 DATA_DIR = os.getenv("DATA_DIR", "./data")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "300"))  # секунд между кругами
+PROXY_URL = os.getenv("PROXY_URL", "")  # необязательно: http://user:pass@host:port
 MIN_SAMPLES = int(os.getenv("MIN_SAMPLES", "10"))  # минимум объявлений для медианы
 
 OLX_API = "https://www.olx.ua/api/v1/offers/"
@@ -428,9 +429,11 @@ async def poller(bot: Bot) -> None:
         ),
         "Accept": "application/json",
         "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8",
+        "Referer": "https://www.olx.ua/",
     }
     async with httpx.AsyncClient(headers=headers, timeout=20,
-                                 follow_redirects=True) as client:
+                                 follow_redirects=True,
+                                 proxy=PROXY_URL or None) as client:
         while True:
             for s in active_searches():
                 try:
@@ -440,7 +443,9 @@ async def poller(bot: Bot) -> None:
                     log.warning("search %s: HTTP %s", s["id"], code)
                     set_error(s["id"], f"OLX вернул HTTP {code}")
                     hint = (
-                        "Похоже, OLX блокирует запросы с сервера. Бот подождёт и повторит."
+                        "Похоже, OLX блокирует запросы с этого сервера (обычно из-за IP дата-центра "
+                        "или не из Украины). Решение: прокси с украинским IP в переменной "
+                        "PROXY_URL или запуск бота с украинского IP."
                         if code in (403, 429)
                         else "Возможно, OLX изменил свой API."
                     )
