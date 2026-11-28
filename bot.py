@@ -3,6 +3,9 @@
 Логика "выгодности": цена объявления сравнивается с медианой цен уже
 виденных объявлений по этому же поиску. Если цена ниже медианы на
 заданный вами процент и больше - вам приходит уведомление.
+
+Управление - через кнопки меню. Доступ: владелец (OWNER_ID) + пользователи,
+которых владелец добавил в разделе "Доступ".
 """
 import asyncio
 import html
@@ -15,20 +18,29 @@ import statistics
 import time
 
 import httpx
-from aiogram import Bot, Dispatcher, Router
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 
 # ---------------------------------------------------------------- настройки
 BOT_TOKEN = os.environ["BOT_TOKEN"]
+OWNER_ID = int(os.environ["OWNER_ID"])  # ваш Telegram ID, управляет доступом
 DATA_DIR = os.getenv("DATA_DIR", "./data")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "300"))  # секунд между кругами
 MIN_SAMPLES = int(os.getenv("MIN_SAMPLES", "10"))  # минимум объявлений для медианы
-OWNER_ID = int(os.environ["OWNER_ID"])  # ваш Telegram ID, управляет доступом
 
 OLX_API = "https://www.olx.ua/api/v1/offers/"
 PAGE_SIZE = 40
@@ -99,6 +111,12 @@ def active_searches():
     ).fetchall()
 
 
+def get_search(search_id: int, chat_id: int):
+    return _conn.execute(
+        "SELECT * FROM searches WHERE id = ? AND chat_id = ?", (search_id, chat_id)
+    ).fetchone()
+
+
 def is_seen(search_id: int, offer_id: int) -> bool:
     row = _conn.execute(
         "SELECT 1 FROM seen WHERE search_id = ? AND offer_id = ?",
@@ -116,6 +134,20 @@ def market_median(search_id: int, currency: str, skip_offer: int):
     if len(rows) < MIN_SAMPLES:
         return None
     return statistics.median(r["price"] for r in rows)
+
+
+def search_stats(search_id: int):
+    """Сколько объявлений в базе и медиана цен в грн (для карточки поиска)."""
+    total = _conn.execute(
+        "SELECT COUNT(*) FROM seen WHERE search_id = ?", (search_id,)
+    ).fetchone()[0]
+    rows = _conn.execute(
+        "SELECT price FROM seen WHERE search_id = ? AND currency = 'UAH' "
+        "AND price > 0",
+        (search_id,),
+    ).fetchall()
+    med = statistics.median(r["price"] for r in rows) if rows else None
+    return total, med
 
 
 # ------------------------------------------------------------------- OLX
@@ -165,26 +197,45 @@ async def fetch_page(client: httpx.AsyncClient, s, offset: int) -> list:
     return r.json().get("data") or []
 
 
+def fmt_num(n) -> str:
+    return f"{int(n):,}".replace(",", " ")
+
+
 def fmt_price(price: float, currency: str) -> str:
-    return f"{int(price):,}".replace(",", " ") + " " + CURRENCY.get(currency, currency)
+    return fmt_num(price) + " " + CURRENCY.get(currency, currency)
 
 
-async def notify(bot: Bot, chat_id: int, o: dict, median: float, drop: int) -> None:
-    warn = "\n⚠️ Подозрительно дёшево, проверьте объявление" if drop >= 70 else ""
-    text = (
-        f"🔥 <b>{html.escape(o['title'])}</b>\n"
-        f"💰 {fmt_price(o['price'], o['currency'])} "
-        f"(на {drop}% ниже медианы {fmt_price(median, o['currency'])})\n"
-        f"📍 {html.escape(o['place'] or 'не указано')}{warn}\n"
-        f"🔗 {o['url']}"
+async def notify(bot: Bot, s, o: dict, median: float, drop: int) -> None:
+    warn = (
+        "\n\n⚠️ <b>Подозрительно дёшево</b> - проверьте продавца и объявление"
+        if drop >= 70
+        else ""
     )
+    title = html.escape(o["title"][:120])
+    link = html.escape(o["url"], quote=True)
+    text = (
+        "🔥 <b>Выгодное предложение</b>\n\n"
+        f"<a href=\"{link}\">{title}</a>\n\n"
+        f"💰 <b>{fmt_price(o['price'], o['currency'])}</b>  ·  на <b>{drop}%</b> ниже рынка\n"
+        f"📊 Медиана: {fmt_price(median, o['currency'])}\n"
+        f"📍 {html.escape(o['place'] or 'не указано')}\n"
+        f"🔎 Поиск: <i>{html.escape(s['query'])}</i>{warn}"
+    )
+    kb = None
+    if o["url"]:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔗 Открыть на OLX", url=o["url"])]
+            ]
+        )
+    chat_id = s["chat_id"]
     try:
         if o["photo"]:
-            await bot.send_photo(chat_id, o["photo"], caption=text)
+            await bot.send_photo(chat_id, o["photo"], caption=text, reply_markup=kb)
             return
     except Exception as e:  # фото не загрузилось - шлём текстом
         log.warning("send_photo failed: %s", e)
-    await bot.send_message(chat_id, text)
+    await bot.send_message(chat_id, text, reply_markup=kb)
 
 
 async def process_search(bot: Bot, client: httpx.AsyncClient, s) -> None:
@@ -197,21 +248,21 @@ async def process_search(bot: Bot, client: httpx.AsyncClient, s) -> None:
             break
         await asyncio.sleep(1.5)
 
-    exclude = [w for w in s["exclude"].lower().split(",") if w.strip()]
+    exclude = [w.strip() for w in s["exclude"].lower().split(",") if w.strip()]
     sent = 0
     for raw in reversed(offers):  # от старых к новым
         o = parse_offer(raw)
         if not o or is_seen(s["id"], o["id"]):
             continue
         haystack = (o["title"] + " " + o["description"]).lower()
-        if any(w.strip() in haystack for w in exclude):
+        if any(w in haystack for w in exclude):
             continue
 
         if seeded:
             median = market_median(s["id"], o["currency"], o["id"])
             if median and o["price"] <= median * (1 - s["discount"] / 100):
                 drop = round((1 - o["price"] / median) * 100)
-                await notify(bot, s["chat_id"], o, median, drop)
+                await notify(bot, s, o, median, drop)
                 sent += 1
                 await asyncio.sleep(0.5)
 
@@ -253,27 +304,178 @@ async def poller(bot: Bot) -> None:
             await asyncio.sleep(POLL_INTERVAL)
 
 
-# ------------------------------------------------------------------ Telegram
-router = Router()  # обычные команды: владелец и добавленные пользователи
-router.message.filter(
-    lambda m: m.from_user is not None and is_allowed(m.from_user.id)
+# ---------------------------------------------------------- тексты и кнопки
+BTN_ADD = "➕ Новый поиск"
+BTN_LIST = "📋 Мои поиски"
+BTN_HELP = "ℹ️ Помощь"
+BTN_ACCESS = "👥 Доступ"
+
+WELCOME = (
+    "👋 <b>Привет!</b>\n\n"
+    "Я слежу за новыми объявлениями на <b>OLX.ua</b> по всей Украине и пишу, "
+    "когда цена заметно ниже рынка.\n\n"
+    "🔎 Создайте поиск, задайте условия - остальное я сделаю сам.\n"
+    "Пользуйтесь меню внизу ↓"
 )
 
-admin = Router()  # управление доступом: только владелец
-admin.message.filter(lambda m: m.from_user is not None and m.from_user.id == OWNER_ID)
+HELP = (
+    "ℹ️ <b>Как это работает</b>\n\n"
+    "1️⃣ Создайте поиск: товар, диапазон цены, нужная скидка и минус-слова.\n"
+    "2️⃣ Сначала я молча собираю базу цен по этому товару.\n"
+    "3️⃣ Каждые несколько минут проверяю новые объявления на OLX.ua.\n"
+    "4️⃣ Если цена ниже медианы на заданный процент - присылаю объявление "
+    "с фото и ссылкой.\n\n"
+    "💡 <b>Советы</b>\n"
+    "• Чем конкретнее запрос (модель, объём памяти), тем точнее оценка.\n"
+    "• Минус-слова отсекают чехлы, запчасти и «на разборку».\n"
+    "• Скидка 70% и больше - частая примета обмана, проверяйте продавца."
+)
 
-denied = Router()  # все остальные
-denied.message.filter(
-    lambda m: m.from_user is not None and not is_allowed(m.from_user.id)
+P_QUERY = (
+    "🔎 <b>Новый поиск · шаг 1 из 5</b>\n\n"
+    "Что ищем? Напишите название товара, например:\n<i>iphone 13 128gb</i>"
+)
+P_PMIN = (
+    "💰 <b>Шаг 2 из 5 · Минимальная цена</b>\n\n"
+    "Введите сумму в грн или нажмите «Пропустить»."
+)
+P_PMAX = (
+    "💰 <b>Шаг 3 из 5 · Максимальная цена</b>\n\n"
+    "Введите сумму в грн или нажмите «Пропустить»."
+)
+P_DISC = (
+    "🎯 <b>Шаг 4 из 5 · Выгодная скидка</b>\n\n"
+    "На сколько процентов ниже медианы цена считается выгодной?\n"
+    "Выберите кнопкой или напишите число от 1 до 90."
+)
+P_EXCL = (
+    "🚫 <b>Шаг 5 из 5 · Минус-слова</b>\n\n"
+    "Объявления с этими словами будут пропускаться. Через запятую, например:\n"
+    "<i>чехол, запчасти, разбит</i>"
 )
 
 
-class Add(StatesGroup):
-    query = State()
-    pmin = State()
-    pmax = State()
-    discount = State()
-    exclude = State()
+def main_kb(user_id: int) -> ReplyKeyboardMarkup:
+    row2 = [KeyboardButton(text=BTN_HELP)]
+    if user_id == OWNER_ID:
+        row2.append(KeyboardButton(text=BTN_ACCESS))
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_LIST)], row2],
+        resize_keyboard=True,
+        input_field_placeholder="Выберите действие в меню ↓",
+    )
+
+
+def kb_add(skip: bool = False, presets: bool = False) -> InlineKeyboardMarkup:
+    rows = []
+    if presets:
+        rows.append([
+            InlineKeyboardButton(text=f"−{v}%", callback_data=f"add:disc:{v}")
+            for v in (10, 15, 20, 30, 40)
+        ])
+    last = []
+    if skip:
+        last.append(InlineKeyboardButton(text="⏭ Пропустить", callback_data="add:skip"))
+    last.append(InlineKeyboardButton(text="✖️ Отмена", callback_data="add:cancel"))
+    rows.append(last)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def fmt_range(s) -> str:
+    lo, hi = s["price_min"], s["price_max"]
+    if lo and hi:
+        return f"{fmt_num(lo)} – {fmt_num(hi)} грн"
+    if lo:
+        return f"от {fmt_num(lo)} грн"
+    if hi:
+        return f"до {fmt_num(hi)} грн"
+    return "любая"
+
+
+def render_list(chat_id: int):
+    rows = _conn.execute(
+        "SELECT * FROM searches WHERE chat_id = ? ORDER BY id", (chat_id,)
+    ).fetchall()
+    kb = []
+    for s in rows:
+        icon = "▶️" if s["active"] else "⏸"
+        kb.append([InlineKeyboardButton(
+            text=f"{icon} {s['query'][:30]} · −{s['discount']}%",
+            callback_data=f"s:open:{s['id']}",
+        )])
+    kb.append([InlineKeyboardButton(text="➕ Новый поиск", callback_data="add:new")])
+    if rows:
+        text = (
+            f"📋 <b>Ваши поиски</b> · {len(rows)}\n\n"
+            "Нажмите на поиск, чтобы открыть его настройки."
+        )
+    else:
+        text = (
+            "📋 <b>Поисков пока нет</b>\n\n"
+            "Создайте первый - я начну следить за объявлениями."
+        )
+    return text, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def render_card(s):
+    total, med = search_stats(s["id"])
+    status = "▶️ Активен" if s["active"] else "⏸ На паузе"
+    ex = html.escape(s["exclude"]) if s["exclude"] else "нет"
+    base = f"{total} объявл."
+    if med:
+        base += f" · медиана {fmt_num(med)} грн"
+    text = (
+        f"🔎 <b>{html.escape(s['query'])}</b>  <code>#{s['id']}</code>\n"
+        "━━━━━━━━━━━━━━━━━\n"
+        f"💰 Цена: {fmt_range(s)}\n"
+        f"🎯 Выгодно: от −{s['discount']}% к медиане\n"
+        f"🚫 Минус-слова: {ex}\n"
+        f"📊 В базе: {base}\n"
+        f"🔔 Статус: {status}"
+    )
+    if not s["seeded"]:
+        text += "\n\n⏳ Собираю базу цен - это займёт пару минут."
+    toggle = "⏸ Пауза" if s["active"] else "▶️ Включить"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text=toggle, callback_data=f"s:tog:{s['id']}"),
+            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"s:del:{s['id']}"),
+        ],
+        [InlineKeyboardButton(text="⬅️ К списку", callback_data="s:list")],
+    ])
+    return text, kb
+
+
+def render_access():
+    rows = _conn.execute("SELECT user_id FROM users ORDER BY added").fetchall()
+    text = f"👥 <b>Доступ к боту</b>\n\n👑 Владелец: <code>{OWNER_ID}</code>\n"
+    if rows:
+        text += "\n✅ Есть доступ:\n" + "\n".join(
+            f"• <code>{r['user_id']}</code>" for r in rows
+        )
+    else:
+        text += "\nДругих пользователей нет."
+    kb = [
+        [InlineKeyboardButton(text=f"❌ Убрать {r['user_id']}",
+                              callback_data=f"u:del:{r['user_id']}")]
+        for r in rows
+    ]
+    kb.append([InlineKeyboardButton(text="➕ Добавить пользователя", callback_data="u:add")])
+    return text, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+async def edit(cb: CallbackQuery, text: str, kb=None) -> None:
+    try:
+        await cb.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:  # "message is not modified" и т.п.
+        pass
+
+
+async def strip_kb(cb: CallbackQuery) -> None:
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass
 
 
 def parse_num(text: str):
@@ -286,50 +488,139 @@ def parse_num(text: str):
     return int(digits)
 
 
-HELP = (
-    "Я слежу за новыми объявлениями на OLX.ua и пишу, когда цена заметно ниже рынка.\n\n"
-    "/add - добавить поиск\n"
-    "/list - мои поиски\n"
-    "/pause N, /resume N - пауза и возобновление\n"
-    "/del N - удалить поиск\n"
-    "/cancel - отменить добавление"
-)
+# ------------------------------------------------------------------ Telegram
+class Add(StatesGroup):
+    query = State()
+    pmin = State()
+    pmax = State()
+    discount = State()
+    exclude = State()
 
 
-ADMIN_HELP = (
-    "\n\nДоступ (только для владельца):\n"
-    "/adduser ID - разрешить пользователю пользоваться ботом\n"
-    "/deluser ID - отозвать доступ\n"
-    "/users - список пользователей с доступом"
-)
+class AddUser(StatesGroup):
+    uid = State()
 
 
-@router.message(Command("start", "help"))
-async def cmd_start(m: Message) -> None:
-    extra = ADMIN_HELP if m.from_user.id == OWNER_ID else ""
-    await m.answer(HELP + extra)
+router = Router()  # владелец и добавленные пользователи
+router.message.filter(lambda m: m.from_user is not None and is_allowed(m.from_user.id))
+router.callback_query.filter(lambda c: is_allowed(c.from_user.id))
+
+admin = Router()  # только владелец
+admin.message.filter(lambda m: m.from_user is not None and m.from_user.id == OWNER_ID)
+admin.callback_query.filter(lambda c: c.from_user.id == OWNER_ID)
+
+denied = Router()  # все остальные
+denied.message.filter(lambda m: m.from_user is not None and not is_allowed(m.from_user.id))
+denied.callback_query.filter(lambda c: not is_allowed(c.from_user.id))
+
+
+# --- главное меню (эти обработчики стоят первыми и работают в любом состоянии)
+@router.message(Command("start"))
+async def cmd_start(m: Message, state: FSMContext) -> None:
+    await state.clear()
+    await m.answer(WELCOME, reply_markup=main_kb(m.from_user.id))
+
+
+@router.message(Command("help"))
+@router.message(F.text == BTN_HELP)
+async def show_help(m: Message, state: FSMContext) -> None:
+    await state.clear()
+    await m.answer(HELP, reply_markup=main_kb(m.from_user.id))
+
+
+@router.message(Command("add"))
+@router.message(F.text == BTN_ADD)
+async def start_add(m: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(Add.query)
+    await m.answer(P_QUERY, reply_markup=kb_add())
+
+
+@router.message(Command("list"))
+@router.message(F.text == BTN_LIST)
+async def show_list(m: Message, state: FSMContext) -> None:
+    await state.clear()
+    text, kb = render_list(m.chat.id)
+    await m.answer(text, reply_markup=kb)
 
 
 @router.message(Command("cancel"))
 async def cmd_cancel(m: Message, state: FSMContext) -> None:
     await state.clear()
-    await m.answer("Отменено.")
+    await m.answer("✖️ Отменено.", reply_markup=main_kb(m.from_user.id))
 
 
-@router.message(Command("add"))
-async def add_start(m: Message, state: FSMContext) -> None:
+@router.message(F.text == BTN_ACCESS)
+async def show_access(m: Message, state: FSMContext) -> None:
+    await state.clear()
+    if m.from_user.id != OWNER_ID:
+        return
+    text, kb = render_access()
+    await m.answer(text, reply_markup=kb)
+
+
+# --- создание поиска
+@router.callback_query(F.data == "add:new")
+async def cb_add_new(cb: CallbackQuery, state: FSMContext) -> None:
+    await cb.answer()
+    await state.clear()
     await state.set_state(Add.query)
-    await m.answer("Что ищем? Например: <i>iphone 13 128gb</i>")
+    await cb.message.answer(P_QUERY, reply_markup=kb_add())
+
+
+@router.callback_query(F.data == "add:cancel")
+async def cb_add_cancel(cb: CallbackQuery, state: FSMContext) -> None:
+    await cb.answer("Отменено")
+    await state.clear()
+    await edit(cb, "✖️ Создание поиска отменено.")
 
 
 @router.message(Add.query)
 async def add_query(m: Message, state: FSMContext) -> None:
-    if not m.text or len(m.text) < 2:
-        await m.answer("Напишите текст запроса.")
+    text = (m.text or "").strip()
+    if len(text) < 2:
+        await m.answer("Напишите название товара текстом.")
         return
-    await state.update_data(query=m.text.strip())
+    await state.update_data(query=text[:100])
     await state.set_state(Add.pmin)
-    await m.answer("Минимальная цена в грн? Число или «-», чтобы пропустить.")
+    await m.answer(P_PMIN, reply_markup=kb_add(skip=True))
+
+
+async def _after_pmin(msg: Message, state: FSMContext, value) -> None:
+    await state.update_data(pmin=value)
+    await state.set_state(Add.pmax)
+    await msg.answer(P_PMAX, reply_markup=kb_add(skip=True))
+
+
+async def _after_pmax(msg: Message, state: FSMContext, value) -> None:
+    await state.update_data(pmax=value)
+    await state.set_state(Add.discount)
+    await msg.answer(P_DISC, reply_markup=kb_add(presets=True))
+
+
+async def _after_disc(msg: Message, state: FSMContext, value: int) -> None:
+    await state.update_data(discount=value)
+    await state.set_state(Add.exclude)
+    await msg.answer(P_EXCL, reply_markup=kb_add(skip=True))
+
+
+async def _finish_add(msg: Message, state: FSMContext, exclude: str) -> None:
+    d = await state.get_data()
+    cur = _conn.execute(
+        "INSERT INTO searches (chat_id, query, price_min, price_max, discount, "
+        "exclude, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (msg.chat.id, d["query"], d.get("pmin"), d.get("pmax"), d["discount"],
+         exclude, int(time.time())),
+    )
+    _conn.commit()
+    await state.clear()
+    s = get_search(cur.lastrowid, msg.chat.id)
+    text, kb = render_card(s)
+    await msg.answer(
+        "✅ <b>Поиск создан!</b>\n"
+        "Дальше пришлю только выгодные новые объявления.\n\n" + text,
+        reply_markup=kb,
+    )
 
 
 @router.message(Add.pmin)
@@ -337,11 +628,9 @@ async def add_pmin(m: Message, state: FSMContext) -> None:
     try:
         v = parse_num(m.text or "")
     except ValueError:
-        await m.answer("Нужно число или «-».")
+        await m.answer("Нужно число, например: 5000")
         return
-    await state.update_data(pmin=v)
-    await state.set_state(Add.pmax)
-    await m.answer("Максимальная цена в грн? Число или «-».")
+    await _after_pmin(m, state, v)
 
 
 @router.message(Add.pmax)
@@ -349,18 +638,13 @@ async def add_pmax(m: Message, state: FSMContext) -> None:
     try:
         v = parse_num(m.text or "")
     except ValueError:
-        await m.answer("Нужно число или «-».")
+        await m.answer("Нужно число, например: 20000")
         return
-    data = await state.get_data()
-    if v is not None and data.get("pmin") and v < data["pmin"]:
+    d = await state.get_data()
+    if v is not None and d.get("pmin") and v < d["pmin"]:
         await m.answer("Максимум меньше минимума. Введите ещё раз.")
         return
-    await state.update_data(pmax=v)
-    await state.set_state(Add.discount)
-    await m.answer(
-        "Насколько процентов ниже медианы считать предложение выгодным? "
-        "Число или «-» (по умолчанию 20)."
-    )
+    await _after_pmax(m, state, v)
 
 
 @router.message(Add.discount)
@@ -368,94 +652,161 @@ async def add_discount(m: Message, state: FSMContext) -> None:
     try:
         v = parse_num(m.text or "")
     except ValueError:
-        await m.answer("Нужно число или «-».")
+        await m.answer("Нужно число от 1 до 90.")
         return
-    if v is not None and not 1 <= v <= 90:
+    v = v or 20
+    if not 1 <= v <= 90:
         await m.answer("Введите значение от 1 до 90.")
         return
-    await state.update_data(discount=v or 20)
-    await state.set_state(Add.exclude)
-    await m.answer(
-        "Минус-слова через запятую (объявления с ними пропускаются), "
-        "например: <i>чехол, запчасти, разбит</i>. Или «-»."
-    )
+    await _after_disc(m, state, v)
 
 
 @router.message(Add.exclude)
 async def add_exclude(m: Message, state: FSMContext) -> None:
-    d = await state.get_data()
     text = (m.text or "").strip()
-    exclude = "" if text == "-" else text.lower()
-    cur = _conn.execute(
-        "INSERT INTO searches (chat_id, query, price_min, price_max, discount, "
-        "exclude, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (m.chat.id, d["query"], d.get("pmin"), d.get("pmax"), d["discount"],
-         exclude, int(time.time())),
+    await _finish_add(m, state, "" if text == "-" else text.lower()[:200])
+
+
+@router.callback_query(F.data == "add:skip")
+async def cb_add_skip(cb: CallbackQuery, state: FSMContext) -> None:
+    await cb.answer()
+    cur = await state.get_state()
+    await strip_kb(cb)
+    if cur == Add.pmin.state:
+        await _after_pmin(cb.message, state, None)
+    elif cur == Add.pmax.state:
+        await _after_pmax(cb.message, state, None)
+    elif cur == Add.exclude.state:
+        await _finish_add(cb.message, state, "")
+
+
+@router.callback_query(F.data.startswith("add:disc:"))
+async def cb_add_disc(cb: CallbackQuery, state: FSMContext) -> None:
+    await cb.answer()
+    if await state.get_state() != Add.discount.state:
+        return
+    await strip_kb(cb)
+    await _after_disc(cb.message, state, int(cb.data.split(":")[2]))
+
+
+# --- мои поиски
+@router.callback_query(F.data == "s:list")
+async def cb_list(cb: CallbackQuery) -> None:
+    await cb.answer()
+    text, kb = render_list(cb.message.chat.id)
+    await edit(cb, text, kb)
+
+
+@router.callback_query(F.data.startswith("s:open:"))
+async def cb_open(cb: CallbackQuery) -> None:
+    await cb.answer()
+    s = get_search(int(cb.data.split(":")[2]), cb.message.chat.id)
+    if not s:
+        text, kb = render_list(cb.message.chat.id)
+        await edit(cb, text, kb)
+        return
+    text, kb = render_card(s)
+    await edit(cb, text, kb)
+
+
+@router.callback_query(F.data.startswith("s:tog:"))
+async def cb_toggle(cb: CallbackQuery) -> None:
+    sid = int(cb.data.split(":")[2])
+    s = get_search(sid, cb.message.chat.id)
+    if not s:
+        await cb.answer("Поиск не найден")
+        return
+    new = 0 if s["active"] else 1
+    _conn.execute("UPDATE searches SET active = ? WHERE id = ?", (new, sid))
+    _conn.commit()
+    await cb.answer("▶️ Включён" if new else "⏸ Поставлен на паузу")
+    text, kb = render_card(get_search(sid, cb.message.chat.id))
+    await edit(cb, text, kb)
+
+
+@router.callback_query(F.data.startswith("s:del:"))
+async def cb_delete_ask(cb: CallbackQuery) -> None:
+    await cb.answer()
+    sid = int(cb.data.split(":")[2])
+    s = get_search(sid, cb.message.chat.id)
+    if not s:
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗑 Да, удалить", callback_data=f"s:delok:{sid}"),
+        InlineKeyboardButton(text="⬅️ Нет", callback_data=f"s:open:{sid}"),
+    ]])
+    await edit(
+        cb,
+        f"🗑 Удалить поиск <b>{html.escape(s['query'])}</b>?\n"
+        "Вся собранная база цен тоже будет удалена.",
+        kb,
+    )
+
+
+@router.callback_query(F.data.startswith("s:delok:"))
+async def cb_delete_ok(cb: CallbackQuery) -> None:
+    sid = int(cb.data.split(":")[2])
+    if get_search(sid, cb.message.chat.id):
+        _conn.execute("DELETE FROM searches WHERE id = ?", (sid,))
+        _conn.execute("DELETE FROM seen WHERE search_id = ?", (sid,))
+        _conn.commit()
+    await cb.answer("Удалено")
+    text, kb = render_list(cb.message.chat.id)
+    await edit(cb, text, kb)
+
+
+# --- доступ (только владелец)
+@admin.callback_query(F.data == "u:add")
+async def cb_user_add(cb: CallbackQuery, state: FSMContext) -> None:
+    await cb.answer()
+    await state.set_state(AddUser.uid)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✖️ Отмена", callback_data="u:cancel")]
+    ])
+    await cb.message.answer(
+        "➕ <b>Добавить пользователя</b>\n\n"
+        "Отправьте его Telegram ID (только цифры).\n"
+        "Узнать ID можно так: человек пишет этому боту, и бот покажет его ID.",
+        reply_markup=kb,
+    )
+
+
+@admin.callback_query(F.data == "u:cancel")
+async def cb_user_cancel(cb: CallbackQuery, state: FSMContext) -> None:
+    await cb.answer("Отменено")
+    await state.clear()
+    await edit(cb, "✖️ Отменено.")
+
+
+@admin.message(AddUser.uid)
+async def add_user_id(m: Message, state: FSMContext) -> None:
+    text = (m.text or "").strip()
+    if not text.isdigit():
+        await m.answer("Нужны только цифры. Попробуйте ещё раз или нажмите «Отмена».")
+        return
+    uid = int(text)
+    if uid == OWNER_ID:
+        await m.answer("Вы и так владелец.")
+        return
+    _conn.execute(
+        "INSERT OR IGNORE INTO users (user_id, added) VALUES (?, ?)",
+        (uid, int(time.time())),
     )
     _conn.commit()
     await state.clear()
-    await m.answer(
-        f"Поиск #{cur.lastrowid} добавлен.\n"
-        "Первый проход соберёт базу цен без уведомлений, дальше буду писать "
-        "только о выгодных новых объявлениях."
-    )
+    await m.answer(f"✅ Доступ выдан: <code>{uid}</code>")
+    t, kb = render_access()
+    await m.answer(t, reply_markup=kb)
 
 
-@router.message(Command("list"))
-async def cmd_list(m: Message) -> None:
-    rows = _conn.execute(
-        "SELECT * FROM searches WHERE chat_id = ? ORDER BY id", (m.chat.id,)
-    ).fetchall()
-    if not rows:
-        await m.answer("Поисков пока нет. Добавьте через /add")
-        return
-    lines = []
-    for s in rows:
-        price = f"{s['price_min'] or 0}-{s['price_max'] or '∞'} грн"
-        status = "▶️" if s["active"] else "⏸"
-        ex = f", минус: {html.escape(s['exclude'])}" if s["exclude"] else ""
-        lines.append(
-            f"{status} #{s['id']} <b>{html.escape(s['query'])}</b> | {price} | "
-            f"от -{s['discount']}%{ex}"
-        )
-    await m.answer("\n".join(lines))
-
-
-async def _set_active(m: Message, command: CommandObject, value: int) -> None:
-    if not command.args or not command.args.strip().isdigit():
-        await m.answer("Укажите номер поиска, например: /pause 1")
-        return
-    cur = _conn.execute(
-        "UPDATE searches SET active = ? WHERE id = ? AND chat_id = ?",
-        (value, int(command.args), m.chat.id),
-    )
+@admin.callback_query(F.data.startswith("u:del:"))
+async def cb_user_del(cb: CallbackQuery) -> None:
+    uid = int(cb.data.split(":")[2])
+    _conn.execute("DELETE FROM users WHERE user_id = ?", (uid,))
     _conn.commit()
-    await m.answer("Готово." if cur.rowcount else "Такого поиска нет.")
-
-
-@router.message(Command("pause"))
-async def cmd_pause(m: Message, command: CommandObject) -> None:
-    await _set_active(m, command, 0)
-
-
-@router.message(Command("resume"))
-async def cmd_resume(m: Message, command: CommandObject) -> None:
-    await _set_active(m, command, 1)
-
-
-@router.message(Command("del"))
-async def cmd_del(m: Message, command: CommandObject) -> None:
-    if not command.args or not command.args.strip().isdigit():
-        await m.answer("Укажите номер поиска, например: /del 1")
-        return
-    sid = int(command.args)
-    cur = _conn.execute(
-        "DELETE FROM searches WHERE id = ? AND chat_id = ?", (sid, m.chat.id)
-    )
-    if cur.rowcount:
-        _conn.execute("DELETE FROM seen WHERE search_id = ?", (sid,))
-    _conn.commit()
-    await m.answer("Удалено." if cur.rowcount else "Такого поиска нет.")
+    await cb.answer("Доступ отозван")
+    text, kb = render_access()
+    await edit(cb, text, kb)
 
 
 def _parse_id(command: CommandObject):
@@ -469,15 +820,13 @@ async def cmd_adduser(m: Message, command: CommandObject) -> None:
     if uid is None:
         await m.answer("Укажите числовой ID, например: /adduser 123456789")
         return
-    if uid == OWNER_ID:
-        await m.answer("Вы и так владелец.")
-        return
-    _conn.execute(
-        "INSERT OR IGNORE INTO users (user_id, added) VALUES (?, ?)",
-        (uid, int(time.time())),
-    )
-    _conn.commit()
-    await m.answer(f"Доступ выдан: <code>{uid}</code>")
+    if uid != OWNER_ID:
+        _conn.execute(
+            "INSERT OR IGNORE INTO users (user_id, added) VALUES (?, ?)",
+            (uid, int(time.time())),
+        )
+        _conn.commit()
+    await m.answer(f"✅ Доступ выдан: <code>{uid}</code>")
 
 
 @admin.message(Command("deluser"))
@@ -489,40 +838,41 @@ async def cmd_deluser(m: Message, command: CommandObject) -> None:
     cur = _conn.execute("DELETE FROM users WHERE user_id = ?", (uid,))
     _conn.commit()
     await m.answer(
-        f"Доступ отозван: <code>{uid}</code>. Его поиски больше не проверяются."
-        if cur.rowcount
+        f"Доступ отозван: <code>{uid}</code>" if cur.rowcount
         else "Такого пользователя в списке нет."
     )
 
 
-@admin.message(Command("users"))
-async def cmd_users(m: Message) -> None:
-    rows = _conn.execute("SELECT user_id FROM users ORDER BY added").fetchall()
-    if not rows:
-        await m.answer("Кроме вас, доступа ни у кого нет.")
-        return
-    await m.answer(
-        "Доступ есть у:\n" + "\n".join(f"<code>{r['user_id']}</code>" for r in rows)
-    )
-
-
+# --- нет доступа
 @denied.message()
-async def no_access(m: Message) -> None:
+async def no_access_msg(m: Message) -> None:
     if m.chat.type == "private":  # в группах молчим
         await m.answer(
-            "У вас нет доступа к этому боту.\n"
-            f"Ваш ID: <code>{m.from_user.id}</code>. "
-            "Передайте его владельцу, чтобы он добавил вас."
+            "🔒 <b>У вас нет доступа к этому боту.</b>\n\n"
+            f"Ваш ID: <code>{m.from_user.id}</code>\n"
+            "Передайте его владельцу, чтобы он вас добавил."
         )
+
+
+@denied.callback_query()
+async def no_access_cb(cb: CallbackQuery) -> None:
+    await cb.answer("Нет доступа", show_alert=True)
 
 
 # ---------------------------------------------------------------------- main
 async def main() -> None:
     init_db()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="add", description="Новый поиск"),
+        BotCommand(command="list", description="Мои поиски"),
+        BotCommand(command="help", description="Как это работает"),
+        BotCommand(command="cancel", description="Отменить действие"),
+    ])
     dp = Dispatcher()
-    dp.include_router(admin)
     dp.include_router(router)
+    dp.include_router(admin)
     dp.include_router(denied)
     task = asyncio.create_task(poller(bot))
     try:
