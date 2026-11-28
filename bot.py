@@ -27,6 +27,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -87,7 +88,7 @@ _conn: sqlite3.Connection
 def init_db() -> None:
     global _conn
     os.makedirs(DATA_DIR, exist_ok=True)
-    _conn = sqlite3.connect(os.path.join(DATA_DIR, "olx.db"))
+    _conn = sqlite3.connect(os.path.join(DATA_DIR, "olx.db"), check_same_thread=False)
     _conn.row_factory = sqlite3.Row
     _conn.executescript(SCHEMA)
     _conn.commit()
@@ -205,37 +206,104 @@ def fmt_price(price: float, currency: str) -> str:
     return fmt_num(price) + " " + CURRENCY.get(currency, currency)
 
 
-async def notify(bot: Bot, s, o: dict, median: float, drop: int) -> None:
-    warn = (
-        "\n\n⚠️ <b>Подозрительно дёшево</b> - проверьте продавца и объявление"
-        if drop >= 70
-        else ""
-    )
-    title = html.escape(o["title"][:120])
-    link = html.escape(o["url"], quote=True)
-    text = (
-        "🔥 <b>Выгодное предложение</b>\n\n"
-        f"<a href=\"{link}\">{title}</a>\n\n"
-        f"💰 <b>{fmt_price(o['price'], o['currency'])}</b>  ·  на <b>{drop}%</b> ниже рынка\n"
-        f"📊 Медиана: {fmt_price(median, o['currency'])}\n"
-        f"📍 {html.escape(o['place'] or 'не указано')}\n"
-        f"🔎 Поиск: <i>{html.escape(s['query'])}</i>{warn}"
-    )
-    kb = None
-    if o["url"]:
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="🔗 Открыть на OLX", url=o["url"])]
-            ]
-        )
-    chat_id = s["chat_id"]
+ALERT_COOLDOWN = 6 * 3600  # не чаще раза в 6 часов на один тип проблемы
+_last_alert: dict = {}
+
+
+async def alert_owner(bot: Bot, key: str, text: str) -> None:
+    """Сообщает владельцу о проблеме с OLX, чтобы она не оставалась молчаливой."""
+    now = time.time()
+    if now - _last_alert.get(key, 0) < ALERT_COOLDOWN:
+        return
+    _last_alert[key] = now
     try:
-        if o["photo"]:
-            await bot.send_photo(chat_id, o["photo"], caption=text, reply_markup=kb)
-            return
-    except Exception as e:  # фото не загрузилось - шлём текстом
-        log.warning("send_photo failed: %s", e)
-    await bot.send_message(chat_id, text, reply_markup=kb)
+        await bot.send_message(OWNER_ID, text)
+    except Exception as e:
+        log.warning("alert failed: %s", e)
+
+
+async def send_photo_safe(bot: Bot, client: httpx.AsyncClient, chat_id: int,
+                          url: str, caption: str) -> bool:
+    """Фото по ссылке; если Telegram не смог её забрать - скачиваем сами."""
+    try:
+        await bot.send_photo(chat_id, url, caption=caption)
+        return True
+    except Exception as e:
+        log.info("send_photo by url failed: %s", e)
+    try:
+        r = await client.get(url, headers={"Accept": "image/*"})
+        r.raise_for_status()
+        await bot.send_photo(
+            chat_id, BufferedInputFile(r.content, filename="photo.jpg"), caption=caption
+        )
+        return True
+    except Exception as e:
+        log.warning("send_photo by upload failed: %s", e)
+    return False
+
+
+async def notify(bot: Bot, client: httpx.AsyncClient, chat_id: int, o: dict,
+                 drop: int) -> None:
+    """Название, фото (если получится), ссылка, ниже - цена."""
+    lines = [
+        f"<b>{html.escape(o['title'][:150])}</b>",
+        "",
+        f"🔗 {html.escape(o['url'])}",
+        "",
+        f"💰 <b>{fmt_price(o['price'], o['currency'])}</b>  (на {drop}% ниже рынка)",
+    ]
+    if drop >= 70:
+        lines += ["", "⚠️ Подозрительно дёшево, проверьте продавца"]
+    text = "\n".join(lines)
+    if o["photo"] and await send_photo_safe(bot, client, chat_id, o["photo"], text):
+        return
+    await bot.send_message(chat_id, text)
+
+
+async def report_seed(bot: Bot, client: httpx.AsyncClient, s, fresh: list) -> None:
+    """Итог первого прохода: сообщаем, что нашли, и сразу показываем лучшие цены."""
+    chat_id = s["chat_id"]
+    name = html.escape(s["query"])
+    if not fresh:
+        await bot.send_message(
+            chat_id,
+            f"🔎 <b>{name}</b>\n\nПо этому запросу ничего не нашлось. Проверьте "
+            "название или уберите ограничения по цене и минус-слова.",
+        )
+        return
+
+    deals = []
+    for o in fresh:
+        median = market_median(s["id"], o["currency"], o["id"])
+        if median and o["price"] <= median * (1 - s["discount"] / 100):
+            deals.append((o, round((1 - o["price"] / median) * 100)))
+    deals.sort(key=lambda d: -d[1])
+
+    total, med = search_stats(s["id"])
+    if total < MIN_SAMPLES:
+        text = (
+            f"🔎 <b>{name}</b>\n\n✅ Нашёл всего {total} объявл. Для оценки выгоды "
+            f"нужно хотя бы {MIN_SAMPLES}, поэтому лучше сделать запрос шире. "
+            "Бот всё равно продолжит следить за новыми."
+        )
+    else:
+        text = (
+            f"🔎 <b>{name}</b>\n\n✅ База цен собрана: {total} объявл."
+            + (f", медиана {fmt_num(med)} грн" if med else "")
+            + "\n"
+        )
+        if deals:
+            text += f"🔥 Выгодных прямо сейчас: {len(deals)}"
+            if len(deals) > 5:
+                text += " (показываю 5 лучших)"
+        else:
+            text += "Выгодных сейчас нет - напишу, как только появится."
+    await bot.send_message(chat_id, text)
+
+    if total >= MIN_SAMPLES:
+        for o, drop in deals[:5]:
+            await notify(bot, client, chat_id, o, drop)
+            await asyncio.sleep(0.5)
 
 
 async def process_search(bot: Bot, client: httpx.AsyncClient, s) -> None:
@@ -249,6 +317,7 @@ async def process_search(bot: Bot, client: httpx.AsyncClient, s) -> None:
         await asyncio.sleep(1.5)
 
     exclude = [w.strip() for w in s["exclude"].lower().split(",") if w.strip()]
+    fresh: list = []  # новые объявления этого прохода
     sent = 0
     for raw in reversed(offers):  # от старых к новым
         o = parse_offer(raw)
@@ -262,7 +331,7 @@ async def process_search(bot: Bot, client: httpx.AsyncClient, s) -> None:
             median = market_median(s["id"], o["currency"], o["id"])
             if median and o["price"] <= median * (1 - s["discount"] / 100):
                 drop = round((1 - o["price"] / median) * 100)
-                await notify(bot, s, o, median, drop)
+                await notify(bot, client, s["chat_id"], o, drop)
                 sent += 1
                 await asyncio.sleep(0.5)
 
@@ -271,11 +340,15 @@ async def process_search(bot: Bot, client: httpx.AsyncClient, s) -> None:
             (s["id"], o["id"], o["title"], o["price"], o["currency"], o["url"],
              int(time.time())),
         )
+        fresh.append(o)
+    _conn.commit()
+
     if not seeded:
         _conn.execute("UPDATE searches SET seeded = 1 WHERE id = ?", (s["id"],))
-        log.info("search %s: база цен собрана (%d объявлений)", s["id"], len(offers))
-    _conn.commit()
-    if sent:
+        _conn.commit()
+        log.info("search %s: база цен собрана (%d объявлений)", s["id"], len(fresh))
+        await report_seed(bot, client, s, fresh)
+    elif sent:
         log.info("search %s: отправлено %d", s["id"], sent)
 
 
@@ -295,11 +368,21 @@ async def poller(bot: Bot) -> None:
                 try:
                     await process_search(bot, client, s)
                 except httpx.HTTPStatusError as e:
-                    log.warning("search %s: HTTP %s", s["id"], e.response.status_code)
-                    if e.response.status_code in (403, 429):
+                    code = e.response.status_code
+                    log.warning("search %s: HTTP %s", s["id"], code)
+                    hint = (
+                        "Похоже, OLX блокирует запросы с сервера. Бот подождёт и повторит."
+                        if code in (403, 429)
+                        else "Возможно, OLX изменил свой API."
+                    )
+                    await alert_owner(bot, f"http{code}",
+                                      f"⚠️ OLX вернул ошибку HTTP {code}. {hint}")
+                    if code in (403, 429):
                         await asyncio.sleep(120)  # нас притормозили - ждём
                 except Exception:
                     log.exception("search %s failed", s["id"])
+                    await alert_owner(bot, "error",
+                                      "⚠️ Ошибка при проверке OLX, детали в логах Railway.")
                 await asyncio.sleep(random.uniform(3, 7))
             await asyncio.sleep(POLL_INTERVAL)
 
@@ -501,17 +584,43 @@ class AddUser(StatesGroup):
     uid = State()
 
 
+# Фильтры - именно async: синхронные функции aiogram запускает в отдельном
+# потоке, а работа с SQLite из чужого потока падает с ошибкой.
+async def _msg_allowed(m: Message) -> bool:
+    return m.from_user is not None and is_allowed(m.from_user.id)
+
+
+async def _cb_allowed(c: CallbackQuery) -> bool:
+    return is_allowed(c.from_user.id)
+
+
+async def _msg_owner(m: Message) -> bool:
+    return m.from_user is not None and m.from_user.id == OWNER_ID
+
+
+async def _cb_owner(c: CallbackQuery) -> bool:
+    return c.from_user.id == OWNER_ID
+
+
+async def _msg_denied(m: Message) -> bool:
+    return m.from_user is not None and not is_allowed(m.from_user.id)
+
+
+async def _cb_denied(c: CallbackQuery) -> bool:
+    return not is_allowed(c.from_user.id)
+
+
 router = Router()  # владелец и добавленные пользователи
-router.message.filter(lambda m: m.from_user is not None and is_allowed(m.from_user.id))
-router.callback_query.filter(lambda c: is_allowed(c.from_user.id))
+router.message.filter(_msg_allowed)
+router.callback_query.filter(_cb_allowed)
 
 admin = Router()  # только владелец
-admin.message.filter(lambda m: m.from_user is not None and m.from_user.id == OWNER_ID)
-admin.callback_query.filter(lambda c: c.from_user.id == OWNER_ID)
+admin.message.filter(_msg_owner)
+admin.callback_query.filter(_cb_owner)
 
 denied = Router()  # все остальные
-denied.message.filter(lambda m: m.from_user is not None and not is_allowed(m.from_user.id))
-denied.callback_query.filter(lambda c: not is_allowed(c.from_user.id))
+denied.message.filter(_msg_denied)
+denied.callback_query.filter(_cb_denied)
 
 
 # --- главное меню (эти обработчики стоят первыми и работают в любом состоянии)
